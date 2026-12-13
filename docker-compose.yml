@@ -1,0 +1,156 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.2
+    command: ["migrate"]
+    environment:
+      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_PG_ENCRYPTION_KEY:?set LAKEKEEPER_PG_ENCRYPTION_KEY in .env}
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - lakehouse
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.2
+    command: ["serve"]
+    ports:
+      - "8181:8181"
+    environment:
+      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_PG_ENCRYPTION_KEY:?set LAKEKEEPER_PG_ENCRYPTION_KEY in .env}
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # Allow Lakekeeper to use the EC2 instance role (IMDSv2) or GitHub OIDC
+      # temporary credentials directly without requiring a separate STS AssumeRole.
+      LAKEKEEPER__ENABLE_AWS_SYSTEM_CREDENTIALS: "true"
+      LAKEKEEPER__S3_ENABLE_DIRECT_SYSTEM_CREDENTIALS: "true"
+      AWS_REGION: ${AWS_REGION:?set AWS_REGION in .env}
+      RUST_LOG: info
+      # Forward temporary OIDC credentials only when set in the host env (CI);
+      # omitted on EC2 so the AWS SDK falls back cleanly to IMDSv2.
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse
+
+  spark-master:
+    build:
+      context: .
+      dockerfile: jobs/Dockerfile
+    image: nyc-mobility-spark:local
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    ports:
+      - "8080:8080" # Spark Master Web UI
+      - "7077:7077" # Spark Master RPC
+      - "4040:4040" # Spark Driver / Application Web UI (when running spark-submit here)
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_MASTER: ${SPARK_MASTER:-spark://spark-master:7077}
+      AWS_REGION: ${AWS_REGION:?set AWS_REGION in .env}
+      S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET in .env}
+      WAREHOUSE_NAME: ${WAREHOUSE_NAME:-nyc_mobility}
+      WAREHOUSE_PREFIX: ${WAREHOUSE_PREFIX:-warehouse}
+      WAREHOUSE_PATH: ${WAREHOUSE_PATH:-s3://${S3_BUCKET}/warehouse}
+      CATALOG_URI: ${CATALOG_URI:-http://lakekeeper:8181/catalog}
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+      # Forward temporary OIDC credentials only when set in the host env (CI).
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
+    volumes:
+      - ./jobs:/app/jobs
+      - ./scripts:/app/scripts:ro
+      - spark_master_local:/tmp/spark-local
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    networks:
+      - lakehouse
+
+  spark-worker-1:
+    image: nyc-mobility-spark:local
+    pull_policy: never
+    hostname: spark-worker-1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--webui-port", "8081"]
+    ports:
+      - "8081:8081" # Worker 1 Web UI
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-4G}
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+      AWS_REGION: ${AWS_REGION:?set AWS_REGION in .env}
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
+    volumes:
+      - ./jobs:/app/jobs
+      - spark_worker_1_local:/tmp/spark-local
+    depends_on:
+      - spark-master
+    networks:
+      - lakehouse
+
+  spark-worker-2:
+    image: nyc-mobility-spark:local
+    pull_policy: never
+    hostname: spark-worker-2
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--webui-port", "8082"]
+    ports:
+      - "8082:8082" # Worker 2 Web UI
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-4G}
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+      AWS_REGION: ${AWS_REGION:?set AWS_REGION in .env}
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
+    volumes:
+      - ./jobs:/app/jobs
+      - spark_worker_2_local:/tmp/spark-local
+    depends_on:
+      - spark-master
+    networks:
+      - lakehouse
+
+volumes:
+  postgres_data:
+  spark_master_local:
+  spark_worker_1_local:
+  spark_worker_2_local:
+
+networks:
+  lakehouse:
+    driver: bridge
