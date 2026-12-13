@@ -1,7 +1,7 @@
 -include .env
 export
 
-.PHONY: up up-sandbox down bootstrap ps logs shell
+.PHONY: up up-sandbox down bootstrap download-data ps logs shell
 
 up:
 	docker compose up -d --build
@@ -18,6 +18,9 @@ down:
 
 bootstrap:
 	docker compose exec -T spark-master bash /app/scripts/bootstrap-catalog.sh
+
+download-data:
+	./scripts/download-data.sh $(MONTH)
 
 ps:
 	docker compose ps
