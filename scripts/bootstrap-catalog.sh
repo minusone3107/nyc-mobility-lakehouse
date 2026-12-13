@@ -40,7 +40,7 @@ if [ -n "${EXISTING}" ]; then
 fi
 
 echo "Creating warehouse '${WAREHOUSE_NAME}' -> s3://${S3_BUCKET}/${WAREHOUSE_PREFIX} (${AWS_REGION})..."
-curl -fsS -X POST "${LAKEKEEPER_BASE}/management/v1/warehouse" \
+RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "${LAKEKEEPER_BASE}/management/v1/warehouse" \
   -H "Content-Type: application/json" \
   -d "{
     \"warehouse-name\": \"${WAREHOUSE_NAME}\",
@@ -51,8 +51,20 @@ curl -fsS -X POST "${LAKEKEEPER_BASE}/management/v1/warehouse" \
       \"region\": \"${AWS_REGION}\",
       \"flavor\": \"aws\",
       \"sts-enabled\": false,
-      \"remote-signing-enabled\": false
+      \"remote-signing-enabled\": true
+    },
+    \"storage-credential\": {
+      \"type\": \"s3\",
+      \"credential-type\": \"aws-system-identity\"
     }
-  }" >/dev/null
+  }")
+
+HTTP_CODE=$(printf '%s\n' "${RESPONSE}" | tail -n 1)
+BODY=$(printf '%s\n' "${RESPONSE}" | sed '$d')
+
+if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+  echo "Failed to create warehouse (HTTP ${HTTP_CODE}): ${BODY}" >&2
+  exit 1
+fi
 
 echo "Warehouse '${WAREHOUSE_NAME}' ready."
